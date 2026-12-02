@@ -14,7 +14,11 @@ dotenv.config();
 const server = express();
 
 server.use(express.json());
-server.use(cors());
+const allowedOrigins = (process.env.FRONTEND_ORIGIN || "http://localhost:5173")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+server.use(cors({ origin: allowedOrigins, credentials: true }));
 server.use(cookieParser());
 server.use(helmet());
 server.use(

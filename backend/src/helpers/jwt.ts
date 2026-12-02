@@ -50,6 +50,22 @@ export const AuthMiddleware = (
   }
 };  
 
+export const OptionalAuthMiddleware = (
+  req: Request,
+  _res: Response,
+  next: NextFunction
+) => {
+  const token = req.cookies?.accessToken;
+  if (token) {
+    try {
+      (req as any).user = jwt.verify(token, ACCESS_TOKEN_SECRET);
+    } catch {
+      // Public catalog requests remain available when a browser has an expired session.
+    }
+  }
+  next();
+};
+
 
 
 

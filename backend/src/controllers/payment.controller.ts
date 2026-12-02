@@ -53,28 +53,13 @@ export const CreatePayment = async (req: Request, res: Response) => {
       paymentMethod,
       customerPhone,
       description,
+      productId,
     } = req.body;
 
     if (!user?.userId) {
       return res.status(401).json({
         isSuccess: false,
         message: "Unauthorized user",
-      });
-    }
-
-    const paymentAmount = Number(amount);
-
-    if (!Number.isFinite(paymentAmount) || paymentAmount <= 0) {
-      return res.status(400).json({
-        isSuccess: false,
-        message: "Please provide a valid amount",
-      });
-    }
-
-    if (!["USD", "SLSH"].includes(currency)) {
-      return res.status(400).json({
-        isSuccess: false,
-        message: "Currency must be USD or SLSH",
       });
     }
 
@@ -94,11 +79,17 @@ export const CreatePayment = async (req: Request, res: Response) => {
       });
     }
 
-    if (gateway === "pbwallet" && currency !== "USD") {
-      return res.status(400).json({
-        isSuccess: false,
-        message: "Premier Wallet only supports USD",
-      });
+    if (productId === undefined) {
+      const paymentAmount = Number(amount);
+      if (!Number.isFinite(paymentAmount) || paymentAmount <= 0) {
+        return res.status(400).json({ isSuccess: false, message: "Please provide a valid amount" });
+      }
+      if (!["USD", "SLSH"].includes(currency)) {
+        return res.status(400).json({ isSuccess: false, message: "Currency must be USD or SLSH" });
+      }
+      if (gateway === "pbwallet" && currency !== "USD") {
+        return res.status(400).json({ isSuccess: false, message: "Premier Wallet only supports USD" });
+      }
     }
 
     // Check API credentials before creating payment
@@ -106,19 +97,84 @@ export const CreatePayment = async (req: Request, res: Response) => {
 
     const reference = `PAY-${randomUUID()}`;
 
-    // Save payment first
-    const payment = await prisma.payment.create({
-      data: {
-        reference,
-        amount: paymentAmount,
-        currency,
-        paymentMethod,
-        status: "pending",
-        customerPhone,
-        description,
-        userId: user.userId,
-      },
-    });
+    let paymentAmount: number;
+    let paymentCurrency: string;
+    let payment: { id: string; productId: string | null };
+
+    if (productId !== undefined) {
+      if (typeof productId !== "string" || !productId) {
+        return res.status(400).json({ isSuccess: false, message: "Please provide a valid product" });
+      }
+
+      const purchase = await prisma.$transaction(async (transaction) => {
+        const product = await transaction.product.findUnique({ where: { id: productId } });
+        if (!product) return { ok: false as const, status: 404, message: "Product not found" };
+        if (!product.isActive) return { ok: false as const, status: 409, message: "This product is not available" };
+        if (!["USD", "SLSH"].includes(product.currency)) {
+          return { ok: false as const, status: 400, message: "This product has an unsupported currency" };
+        }
+        if (gateway === "pbwallet" && product.currency !== "USD") {
+          return { ok: false as const, status: 400, message: "Premier Wallet only supports USD" };
+        }
+
+        const reserved = await transaction.product.updateMany({
+          where: { id: product.id, isActive: true, stock: { gt: 0 } },
+          data: { stock: { decrement: 1 } },
+        });
+        if (reserved.count !== 1) return { ok: false as const, status: 409, message: "This product is out of stock" };
+
+        const createdPayment = await transaction.payment.create({
+          data: {
+            reference,
+            amount: product.price,
+            currency: product.currency,
+            paymentMethod,
+            status: "pending",
+            customerPhone,
+            description: product.name,
+            userId: user.userId,
+            productId: product.id,
+          },
+        });
+        return { ok: true as const, payment: createdPayment, amount: Number(product.price), currency: product.currency };
+      });
+
+      if (!purchase.ok) {
+        return res.status(purchase.status).json({ isSuccess: false, message: purchase.message });
+      }
+
+      payment = purchase.payment;
+      paymentAmount = purchase.amount;
+      paymentCurrency = purchase.currency;
+    } else {
+      paymentAmount = Number(amount);
+      paymentCurrency = currency;
+      if (!Number.isFinite(paymentAmount) || paymentAmount <= 0) {
+        return res.status(400).json({ isSuccess: false, message: "Please provide a valid amount" });
+      }
+      if (!["USD", "SLSH"].includes(paymentCurrency)) {
+        return res.status(400).json({ isSuccess: false, message: "Currency must be USD or SLSH" });
+      }
+      if (gateway === "pbwallet" && paymentCurrency !== "USD") {
+        return res.status(400).json({
+          isSuccess: false,
+          message: "Premier Wallet only supports USD",
+        });
+      }
+
+      payment = await prisma.payment.create({
+        data: {
+          reference,
+          amount: paymentAmount,
+          currency: paymentCurrency,
+          paymentMethod,
+          status: "pending",
+          customerPhone,
+          description,
+          userId: user.userId,
+        },
+      });
+    }
 
     try {
       const response = await fetch(SIFALO_BASE_URL, {
@@ -131,7 +187,7 @@ export const CreatePayment = async (req: Request, res: Response) => {
           account: customerPhone,
           gateway,
           amount: String(paymentAmount),
-          currency,
+          currency: paymentCurrency,
           order_id: reference,
         }),
         signal: AbortSignal.timeout(120000),
@@ -150,21 +206,30 @@ export const CreatePayment = async (req: Request, res: Response) => {
         status = "pending";
       }
 
-      const updatedPayment = await prisma.payment.update({
-        where: { id: payment.id },
-        data: {
-          providerRef: result.sid ?? null,
-          status,
-          providerResponse: JSON.stringify(result),
-        },
+      const updatedPayment = await prisma.$transaction(async (transaction) => {
+        const changed = await transaction.payment.updateMany({
+          where: { id: payment.id, status: "pending" },
+          data: {
+            providerRef: result.sid ?? null,
+            status,
+            providerResponse: JSON.stringify(result),
+          },
+        });
+        if (changed.count === 1 && status === "failed" && payment.productId) {
+          await transaction.product.update({
+            where: { id: payment.productId },
+            data: { stock: { increment: 1 } },
+          });
+        }
+        return transaction.payment.findUnique({ where: { id: payment.id } });
       });
 
       return res.status(201).json({
-        isSuccess: status !== "failed",
+        isSuccess: updatedPayment?.status === "success" || updatedPayment?.status === "pending",
         message:
-          status === "success"
+          updatedPayment?.status === "success"
             ? "Payment completed successfully"
-            : status === "pending"
+            : updatedPayment?.status === "pending"
               ? "Please approve the payment on your phone"
               : result.response || "Payment failed",
         payment: updatedPayment,
@@ -238,6 +303,13 @@ export const VerifyPayment = async (req: Request, res: Response) => {
         payment,
       });
     }
+    if (payment.status === "failed" || payment.status === "cancelled") {
+      return res.status(200).json({
+        isSuccess: false,
+        message: `Payment is already ${payment.status}`,
+        payment,
+      });
+    }
 
     const verifyResponse = await fetch(SIFALO_VERIFY_URL, {
       method: "POST",
@@ -272,34 +344,46 @@ export const VerifyPayment = async (req: Request, res: Response) => {
         });
       }
 
-      const updatedPayment = await prisma.payment.update({
-        where: { id: payment.id },
-        data: {
-          status: "success",
-          providerRef: result.sid ?? payment.providerRef,
-          providerResponse: JSON.stringify(result),
-        },
+      const updatedPayment = await prisma.$transaction(async (transaction) => {
+        await transaction.payment.updateMany({
+          where: { id: payment.id, status: "pending" },
+          data: {
+            status: "success",
+            providerRef: result.sid ?? payment.providerRef,
+            providerResponse: JSON.stringify(result),
+          },
+        });
+        return transaction.payment.findUnique({ where: { id: payment.id } });
       });
 
       return res.status(200).json({
-        isSuccess: true,
-        message: "Payment verified successfully",
+        isSuccess: updatedPayment?.status === "success",
+        message: updatedPayment?.status === "success" ? "Payment verified successfully" : "Payment status changed while verification was in progress",
         payment: updatedPayment,
       });
     }
 
     if (code === "600" || code === "604") {
-      const updatedPayment = await prisma.payment.update({
-        where: { id: payment.id },
-        data: {
-          status: "failed",
-          providerResponse: JSON.stringify(result),
-        },
+      const updatedPayment = await prisma.$transaction(async (transaction) => {
+        const changed = await transaction.payment.updateMany({
+          where: { id: payment.id, status: "pending" },
+          data: {
+            status: "failed",
+            providerResponse: JSON.stringify(result),
+          },
+        });
+        if (changed.count === 1 && payment.productId) {
+          await transaction.product.update({
+            where: { id: payment.productId },
+            data: { stock: { increment: 1 } },
+          });
+        }
+        return transaction.payment.findUnique({ where: { id: payment.id } });
       });
 
       return res.status(200).json({
-        isSuccess: false,
-        message: result.response || "Payment failed",
+        isSuccess: updatedPayment?.status === "success",
+        message: updatedPayment?.status === "success" ? "Payment already completed" : result.response || "Payment failed",
         payment: updatedPayment,
       });
     }
@@ -307,15 +391,16 @@ export const VerifyPayment = async (req: Request, res: Response) => {
     const updatedPayment = await prisma.payment.update({
       where: { id: payment.id },
       data: {
-        status: "pending",
         providerRef: result.sid ?? payment.providerRef,
         providerResponse: JSON.stringify(result),
       },
     });
 
     return res.status(200).json({
-      isSuccess: false,
-      message: "Payment is still pending. Please approve it on your phone.",
+      message: updatedPayment.status === "success"
+        ? "Payment was confirmed while verification was in progress"
+        : "Payment is still pending. Please approve it on your phone.",
+      isSuccess: updatedPayment.status === "success",
       payment: updatedPayment,
     });
   } catch (error) {
@@ -334,6 +419,7 @@ export const GetMyPayments = async (req: Request, res: Response) => {
     const user = (req as any).user;
 
     const payments = await prisma.payment.findMany({
+      include: { product: true },
       where: {
         userId: user.userId,
       },
@@ -362,6 +448,7 @@ export const GetAllPayments = async (req: Request, res: Response) => {
   try {
     const payments = await prisma.payment.findMany({
       include: {
+        product: true,
         user: {
           select: {
             id: true,

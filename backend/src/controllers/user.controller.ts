@@ -5,8 +5,8 @@ import { generationAccessToken } from "../helpers/jwt";
 
 export const RegisterUser = async (req: Request, res: Response) => {
   try {
-    const { name, email, password, role } = req.body;
-    if (!name || !email || !password || !role) {
+    const { name, email, password } = req.body;
+    if (!name || !email || !password) {
       return res.status(400).json({
         isSuccess: false,
         message: "Oops! plese the fields is not complete",
@@ -33,7 +33,7 @@ export const RegisterUser = async (req: Request, res: Response) => {
         name,
         email: email.toLowerCase(),
         password: hashedPassword,
-        role : role === 'admin' ? 'admin' : 'customer',
+        role: "customer",
       },
     });
 

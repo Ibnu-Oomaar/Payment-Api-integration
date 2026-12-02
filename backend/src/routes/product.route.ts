@@ -11,6 +11,7 @@ import {
 
 import {
   AuthMiddleware,
+  OptionalAuthMiddleware,
   RoleMiddleware,
 } from "../helpers/jwt";
 
@@ -18,9 +19,9 @@ const router = Router();
 
 router.post("/create", AuthMiddleware, RoleMiddleware("admin"), CreateProduct);
 
-router.get("/all", AuthMiddleware, GetAllProducts);
+router.get("/all", OptionalAuthMiddleware, GetAllProducts);
 
-router.get("/:id", AuthMiddleware, GetOneProduct);
+router.get("/:id", OptionalAuthMiddleware, GetOneProduct);
 
 router.put("/update/:id", AuthMiddleware, RoleMiddleware("admin"), UpdateProduct);
 

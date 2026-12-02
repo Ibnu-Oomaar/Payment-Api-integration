@@ -166,21 +166,40 @@ export const SifaloWebhook = async (
       });
     }
 
-    // 8. Update payment
-    await prisma.payment.update({
-      where: {
-        id: payment.id,
-      },
-      data: {
-        status: paymentStatus,
-        providerRef: sid ? String(sid) : payment.providerRef,
-        providerResponse: JSON.stringify({
-          event_id: String(event_id),
-          response,
-          status: resultStatus,
-          code: resultCode,
-        }),
-      },
+    if (payment.status === "cancelled" || (payment.status === "failed" && paymentStatus !== "success")) {
+      return res.status(200).json({
+        isSuccess: true,
+        message: "Payment is already in a final state",
+      });
+    }
+
+    await prisma.$transaction(async (transaction) => {
+      const updated = await transaction.payment.updateMany({
+        where: { id: payment.id, status: payment.status },
+        data: {
+          status: paymentStatus,
+          providerRef: sid ? String(sid) : payment.providerRef,
+          providerResponse: JSON.stringify({
+            event_id: String(event_id),
+            response,
+            status: resultStatus,
+            code: resultCode,
+          }),
+        },
+      });
+
+      if (updated.count !== 1) return;
+      if (payment.status === "pending" && paymentStatus === "failed" && payment.productId) {
+        await transaction.product.update({
+          where: { id: payment.productId },
+          data: { stock: { increment: 1 } },
+        });
+      } else if (payment.status === "failed" && paymentStatus === "success" && payment.productId) {
+        await transaction.product.updateMany({
+          where: { id: payment.productId, stock: { gt: 0 } },
+          data: { stock: { decrement: 1 } },
+        });
+      }
     });
 
     return res.status(200).json({
