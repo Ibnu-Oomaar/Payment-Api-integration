@@ -2,6 +2,13 @@
 import { Request, Response } from "express";
 import { randomUUID } from "crypto";
 import prisma from "../helpers/prisma";
+import {
+  createSifaloBasicAuthHeader,
+  getSifaloFailureMessage,
+  getSifaloGateway,
+  parseSifaloResponse,
+  sanitizeSifaloResponse,
+} from "../helpers/sifalopay";
 
 const SIFALO_BASE_URL =
   process.env.SIFALO_BASE_URL ||
@@ -12,34 +19,14 @@ const SIFALO_VERIFY_URL =
   "https://spay-api.sifalo.net/gateway/verify.php";
 
 const getSifaloAuth = () => {
-  const apiUser = process.env.SIFALO_API_USER;
-  const apiKey = process.env.SIFALO_API_KEY;
+  const apiUser = process.env.SIFALO_API_USER?.trim();
+  const apiKey = process.env.SIFALO_API_KEY?.trim();
 
   if (!apiUser || !apiKey) {
-    throw new Error("SifaaloPay API credentials are missing");
+    throw new Error("SIFALO_API_USER and SIFALO_API_KEY are required");
   }
 
-  return Buffer.from(`${apiUser}:${apiKey}`).toString("base64");
-};
-
-type SifaloResponse = {
-  code?: string | number;
-  sid?: string;
-  response?: string;
-  status?: string;
-  amount?: string | number;
-  currency?: string;
-};
-
-const getGateway = (paymentMethod: string) => {
-  const gateways: Record<string, string> = {
-    zaad: "waafi",
-    waafi: "waafi",
-    premier_wallet: "pbwallet",
-    edahab: "edahab",
-  };
-
-  return gateways[paymentMethod];
+  return createSifaloBasicAuthHeader(apiUser, apiKey);
 };
 
 // CREATE PAYMENT
@@ -63,7 +50,7 @@ export const CreatePayment = async (req: Request, res: Response) => {
       });
     }
 
-    const gateway = getGateway(paymentMethod);
+    const gateway = getSifaloGateway(paymentMethod);
 
     if (!gateway) {
       return res.status(400).json({
@@ -180,7 +167,7 @@ export const CreatePayment = async (req: Request, res: Response) => {
       const response = await fetch(SIFALO_BASE_URL, {
         method: "POST",
         headers: {
-          Authorization: `Basic ${auth}`,
+          Authorization: auth,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -193,18 +180,45 @@ export const CreatePayment = async (req: Request, res: Response) => {
         signal: AbortSignal.timeout(120000),
       });
 
-      const result =
-        (await response.json()) as SifaloResponse;
+      const rawBody = await response.text();
+      const result = parseSifaloResponse(rawBody);
+      if (!result) {
+        console.error("[SifaloPay] charge response", {
+          httpStatus: response.status,
+          code: "unknown",
+          response: sanitizeSifaloResponse(rawBody, [
+            process.env.SIFALO_API_USER,
+            process.env.SIFALO_API_KEY,
+          ]),
+        });
+        throw new Error("SifaloPay returned an invalid charge response");
+      }
 
       const code = String(result.code ?? "");
 
-      let status: "success" | "pending" | "failed" = "failed";
-
-      if (code === "601") {
+      let status: "success" | "pending" | "failed";
+      if (code === "601" && response.ok) {
         status = "success";
-      } else if (code === "603") {
+      } else if (code === "600" || code === "604" || code === "0" || code === "404") {
+        status = "failed";
+      } else {
         status = "pending";
       }
+
+      const providerError = !response.ok || status === "failed" || (status === "pending" && code !== "603");
+      const logResponse = providerError
+        ? console.warn
+        : console.info;
+      logResponse("[SifaloPay] charge response", {
+        httpStatus: response.status,
+        code: code || "unknown",
+        ...(providerError && {
+          response: sanitizeSifaloResponse(result.response ?? rawBody, [
+            process.env.SIFALO_API_USER,
+            process.env.SIFALO_API_KEY,
+          ]),
+        }),
+      });
 
       const updatedPayment = await prisma.$transaction(async (transaction) => {
         const changed = await transaction.payment.updateMany({
@@ -230,13 +244,18 @@ export const CreatePayment = async (req: Request, res: Response) => {
           updatedPayment?.status === "success"
             ? "Payment completed successfully"
             : updatedPayment?.status === "pending"
-              ? "Please approve the payment on your phone"
-              : result.response || "Payment failed",
+              ? code === "603" && response.ok
+                ? "Please approve the payment on your phone"
+                : "Payment status is pending. Verify this payment before retrying."
+              : getSifaloFailureMessage(code, result.response),
         payment: updatedPayment,
       });
     } catch (error) {
       // A timeout does not mean the provider rejected the payment.
       // Keep it pending and verify before attempting another charge.
+      console.warn("[SifaloPay] charge did not return a confirmed result", {
+        errorType: error instanceof Error ? error.name : "UnknownError",
+      });
       await prisma.payment.update({
         where: { id: payment.id },
         data: {
@@ -311,6 +330,7 @@ export const VerifyPayment = async (req: Request, res: Response) => {
       });
     }
 
+    // SifaloPay verification uses JSON without HTTP Basic authentication.
     const verifyResponse = await fetch(SIFALO_VERIFY_URL, {
       method: "POST",
       headers: {
@@ -324,13 +344,43 @@ export const VerifyPayment = async (req: Request, res: Response) => {
       signal: AbortSignal.timeout(30000),
     });
 
-    const result =
-      (await verifyResponse.json()) as SifaloResponse;
+    const rawVerifyBody = await verifyResponse.text();
+    const result = parseSifaloResponse(rawVerifyBody);
+    if (!result) {
+      console.error("[SifaloPay] verify response", {
+        httpStatus: verifyResponse.status,
+        code: "unknown",
+        response: sanitizeSifaloResponse(rawVerifyBody, [
+          process.env.SIFALO_API_USER,
+          process.env.SIFALO_API_KEY,
+        ]),
+      });
+      return res.status(502).json({
+        isSuccess: false,
+        message: "SifaloPay returned an invalid verification response. Payment remains pending.",
+      });
+    }
 
     const code = String(result.code ?? "");
+    const verificationError =
+      !verifyResponse.ok ||
+      (code !== "601" && code !== "603") ||
+      result.status === "failed" ||
+      result.status === "refunded";
+    const logVerifyResponse = verificationError ? console.warn : console.info;
+    logVerifyResponse("[SifaloPay] verify response", {
+      httpStatus: verifyResponse.status,
+      code: code || "unknown",
+      ...(verificationError && {
+        response: sanitizeSifaloResponse(result.response ?? rawVerifyBody, [
+          process.env.SIFALO_API_USER,
+          process.env.SIFALO_API_KEY,
+        ]),
+      }),
+    });
 
     // Only mark paid if provider confirms success and amount matches.
-    if (result.status === "success" && code === "601") {
+    if (verifyResponse.ok && result.status === "success" && code === "601") {
       const verifiedAmount = Number(result.amount);
 
       if (
@@ -363,7 +413,11 @@ export const VerifyPayment = async (req: Request, res: Response) => {
       });
     }
 
-    if (code === "600" || code === "604") {
+    if (
+      verifyResponse.ok &&
+      result.status === "failed" &&
+      (code === "600" || code === "604")
+    ) {
       const updatedPayment = await prisma.$transaction(async (transaction) => {
         const changed = await transaction.payment.updateMany({
           where: { id: payment.id, status: "pending" },
