@@ -1,0 +1,80 @@
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/client"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// User roles
+enum Role {
+  admin
+  customer
+}
+
+// Payment status
+enum PaymentStatus {
+  pending
+  success
+  failed
+  cancelled
+}
+
+// Payment methods
+enum PaymentMethod {
+  zaad
+  waafi
+  premier_wallet
+  edahab
+}
+
+// Users: Admin and Customer
+model User {
+  id        String   @id @default(uuid())
+  name      String
+  email     String   @unique
+  password  String
+  role      Role     @default(customer)
+  isActive  Boolean  @default(true)
+
+  payments  Payment[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// Products
+model Product {
+  id        String   @id @default(uuid())
+  name      String
+  price     Decimal  @db.Decimal(10, 2)
+  stock     Int      @default(0)
+  isActive  Boolean  @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// Payments
+
+model Payment {
+  id               String        @id @default(uuid())
+  reference        String        @unique
+  providerRef      String?
+  amount           Decimal       @db.Decimal(10, 2)
+  currency         String        @default("USD")
+  paymentMethod    PaymentMethod
+  status           PaymentStatus @default(pending)
+
+  customerPhone    String
+  description      String?
+  providerResponse String?
+
+  userId           String
+  user             User          @relation(fields: [userId], references: [id])
+
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+}
